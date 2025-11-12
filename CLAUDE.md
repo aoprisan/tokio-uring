@@ -55,6 +55,132 @@ cargo test --test <test_file>    # Run all tests in a specific test file
 
 ## Architecture
 
+### High-Level Architecture Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│  Application (Multi-threaded for concurrency)                           │
+└─────────────────────────────────────────────────────────────────────────┘
+         │                    │                    │
+         │ Thread 1           │ Thread 2           │ Thread N
+         ▼                    ▼                    ▼
+┌────────────────────┐ ┌────────────────────┐ ┌────────────────────┐
+│  tokio-uring       │ │  tokio-uring       │ │  tokio-uring       │
+│  Runtime           │ │  Runtime           │ │  Runtime           │
+│  ┌──────────────┐  │ │  ┌──────────────┐  │ │  ┌──────────────┐  │
+│  │  LocalSet    │  │ │  │  LocalSet    │  │ │  │  LocalSet    │  │
+│  │  (!Send      │  │ │  │  (!Send      │  │ │  │  (!Send      │  │
+│  │   tasks)     │  │ │  │   tasks)     │  │ │  │   tasks)     │  │
+│  └──────────────┘  │ │  └──────────────┘  │ │  └──────────────┘  │
+│         │          │ │         │          │ │         │          │
+│  ┌──────▼────────┐ │ │  ┌──────▼────────┐ │ │  ┌──────▼────────┐ │
+│  │ Tokio Runtime │ │ │  │ Tokio Runtime │ │ │  │ Tokio Runtime │ │
+│  │ (current-     │ │ │  │ (current-     │ │ │  │ (current-     │ │
+│  │  thread)      │ │ │  │  thread)      │ │ │  │  thread)      │ │
+│  │               │ │ │  │               │ │ │  │               │ │
+│  │  ┌─────────┐  │ │ │  │  ┌─────────┐  │ │ │  │  ┌─────────┐  │ │
+│  │  │  epoll  │  │ │ │  │  │  epoll  │  │ │  │  │  epoll  │  │ │
+│  │  └────┬────┘  │ │ │  │  └────┬────┘  │ │ │  │  └────┬────┘  │ │
+│  └───────┼───────┘ │ │  └───────┼───────┘ │ │  └───────┼───────┘ │
+│          │         │ │          │         │ │          │         │
+│  ┌───────▼───────┐ │ │  ┌───────▼───────┐ │ │  ┌───────▼───────┐ │
+│  │ io-uring      │ │ │  │ io-uring      │ │ │  │ io-uring      │ │
+│  │ Driver        │ │ │  │ Driver        │ │ │  │ Driver        │ │
+│  │               │ │ │  │               │ │ │  │               │ │
+│  │ Ops:          │ │ │  │ Ops:          │ │ │  │ Ops:          │ │
+│  │ ┌───────────┐ │ │ │  │ ┌───────────┐ │ │ │  │ ┌───────────┐ │ │
+│  │ │ Slab<     │ │ │ │  │ │ Slab<     │ │ │ │  │ │ Slab<     │ │ │
+│  │ │ Lifecycle>│ │ │ │  │ │ Lifecycle>│ │ │ │  │ │ Lifecycle>│ │ │
+│  │ └───────────┘ │ │ │  │ └───────────┘ │ │ │  │ └───────────┘ │ │
+│  │ ┌───────────┐ │ │ │  │ ┌───────────┐ │ │ │  │ ┌───────────┐ │ │
+│  │ │ Slab<     │ │ │ │  │ │ Slab<     │ │ │ │  │ │ Slab<     │ │ │
+│  │ │Completion>│ │ │ │  │ │Completion>│ │ │ │  │ │Completion>│ │ │
+│  │ └───────────┘ │ │ │  │ └───────────┘ │ │ │  │ └───────────┘ │ │
+│  └───────┬───────┘ │ │  └───────┬───────┘ │ │  └───────┬───────┘ │
+└──────────┼─────────┘ └──────────┼─────────┘ └──────────┼─────────┘
+           │                      │                      │
+      ┌────▼────┐            ┌────▼────┐            ┌────▼────┐
+      │ SQ | CQ │            │ SQ | CQ │            │ SQ | CQ │
+      └────┬────┘            └────┬────┘            └────┬────┘
+           │                      │                      │
+═══════════▼══════════════════════▼══════════════════════▼═══════════
+           │         Linux Kernel (io-uring)              │
+═══════════╧══════════════════════╧══════════════════════╧═══════════
+
+SQ = Submission Queue (shared memory ring buffer)
+CQ = Completion Queue (shared memory ring buffer)
+```
+
+### Operation Flow Diagram
+
+```
+User Code                    Driver                  Kernel
+    │                          │                        │
+    │ 1. Create operation      │                        │
+    │    with buffer           │                        │
+    ├──────────────────────────▶                        │
+    │                          │                        │
+    │ 2. Submit to driver      │                        │
+    ├──────────────────────────▶                        │
+    │                          │ 3. Store in Slab       │
+    │                          │    Slab<Lifecycle>     │
+    │                          │    index: 42           │
+    │                          │    state: Submitted    │
+    │                          │    buffer: [owned]     │
+    │                          │                        │
+    │                          │ 4. Push to SQ          │
+    │                          ├───────────────────────▶│
+    │                          │                        │
+    │ 5. await future          │                        │ 6. Process
+    │    (poll returns Pending)│                        │    operation
+    ├──────────────────────────▶ 7. Set Waiting state   │
+    │         ...              │    store Waker         │    ...
+    │                          │                        │
+    │                          │◀───────────────────────┤
+    │                          │ 8. CQE arrives         │
+    │                          │    user_data: 42       │
+    │                          │                        │
+    │                          │ 9. Lookup op in Slab   │
+    │                          │    set Completed state │
+    │                          │    wake task           │
+    │                          │                        │
+    │◀─────────────────────────┤ 10. Return result      │
+    │ 11. Get (result, buffer) │     + buffer ownership │
+    │                          │                        │
+    └──────────────────────────────────────────────────────
+```
+
+### Buffer Ownership Flow
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ Application allocates buffer                                      │
+│   let buf = vec![0u8; 4096];                                      │
+└───────────────────────────┬──────────────────────────────────────┘
+                            │ ownership transferred
+                            ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ Operation takes ownership                                         │
+│   file.read_at(buf, 0)                                            │
+└───────────────────────────┬──────────────────────────────────────┘
+                            │ buffer stored
+                            ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ Driver stores buffer in Slab<Lifecycle>                           │
+│   - Buffer cannot be accessed by user                             │
+│   - Buffer remains at stable memory location                      │
+│   - Kernel accesses buffer via pointer                            │
+└───────────────────────────┬──────────────────────────────────────┘
+                            │ operation completes
+                            ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ Buffer ownership returned to caller                               │
+│   let (res, buf) = future.await;                                  │
+│   - User regains full access to buffer                            │
+│   - Buffer contains data read from kernel                         │
+└──────────────────────────────────────────────────────────────────┘
+```
+
 ### Runtime Design
 
 tokio-uring uses a **thread-per-core isolated model** (no work-stealing). Each runtime thread owns:
